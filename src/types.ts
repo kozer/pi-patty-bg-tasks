@@ -183,7 +183,7 @@ export interface UiOverlayOptions {
     width?: number | `${number}%`;
     minWidth?: number;
     maxHeight?: number | `${number}%`;
-    anchor?: string;
+    anchor?: "center" | "top-left" | "top-right" | "bottom-left" | "bottom-right" | "top-center" | "bottom-center" | "left-center" | "right-center";
     margin?: number;
 }
 

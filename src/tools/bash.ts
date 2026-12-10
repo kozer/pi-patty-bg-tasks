@@ -190,12 +190,12 @@ async function runForeground(args: {
     const job = createRunningJob({
         id,
         command,
-        cwd,
+        cwd: ctx.cwd,
         pid: spawned.pid,
         logPath,
         toolCallId,
         isBackgrounded: false,
-        retry: createShellRetry({ reg, pi, command, cwd }),
+        retry: createShellRetry({ reg, pi, command, cwd: ctx.cwd }),
     });
     // Foreground jobs are tracked for the sidebar / Ctrl+Shift+B but not counted
     // as "started" until they actually move to the background (see below).
