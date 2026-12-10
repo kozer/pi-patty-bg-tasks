@@ -214,9 +214,9 @@ async function runForeground(args: {
 
     // Timeout timer.
     const timeoutTimer = setTimeout(() => {
-        if (reg.nonInteractive) return;
         if (!reg.foreground.has(toolCallId)) return;
-        if (!isAutoBackgroundAllowed(command)) {
+        // Print mode (pi -p) has nobody to report a background job to: kill at the timeout.
+        if (reg.nonInteractive || !isAutoBackgroundAllowed(command)) {
             // Not eligible for auto-background (e.g. `sleep`) — kill it, but
             // leave a marker in the log first so the model can tell a timeout
             // kill apart from a normal failure (Claude Code prepends
