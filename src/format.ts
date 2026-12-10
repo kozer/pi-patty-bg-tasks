@@ -76,3 +76,19 @@ export function truncateTail(content: string, maxChars: number): string {
 export function textBlock(s: string): { type: "text"; text: string } {
     return { type: "text" as const, text: s };
 }
+
+/** "850" / "28.4k" / "1.2M" — compact human-readable token count. */
+export function formatTokens(tokens: number): string {
+    if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+    if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+    if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+    return `${Math.round(tokens)}`;
+}
+
+/** "$0.004" / "$0.12" / "$1.45" — compact USD cost string. */
+export function formatCost(usd: number): string {
+    if (!Number.isFinite(usd) || usd <= 0) return "$0.00";
+    if (usd < 0.01) return `$${usd.toFixed(4)}`;
+    if (usd < 1) return `$${usd.toFixed(3)}`;
+    return `$${usd.toFixed(2)}`;
+}

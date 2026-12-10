@@ -17,7 +17,7 @@ import {
 } from "node:fs";
 import { oneLine } from "./format.ts";
 import { sanitizeDisplayLine } from "./output.ts";
-import type { Job } from "./types.ts";
+import type { Job, JobUsage } from "./types.ts";
 
 const AGENT_POLL_MS = 250;
 const MAX_READ_CHUNK_BYTES = 64 * 1024;
@@ -25,9 +25,25 @@ const TOOL_ARG_MAX_CHARS = 120;
 const ERROR_PREVIEW_MAX_CHARS = 160;
 const LIVE_STATUS_MAX_CHARS = 120;
 
+interface TurnUsageSample {
+    contextTokens: number;
+    totalTokens: number;
+    cacheReadTokens: number;
+    costUsd: number;
+}
+
 export interface AgentStreamState {
     turnCount: number;
     liveStatus: string;
+    sessionId?: string;
+    /** Cumulative usage from completed assistant messages. */
+    completedTotalTokens: number;
+    completedCacheRead: number;
+    completedCostUsd: number;
+    /** Latest context size seen across turns. */
+    latestContextTokens: number;
+    /** Live usage from the currently streaming assistant message (not yet committed). */
+    activeTurnUsage?: TurnUsageSample;
     /** True while assistant `text_delta` has written characters without a trailing `\n`. */
     inTextLine: boolean;
     /** True if the current assistant message already emitted text via `text_delta`. */
@@ -44,12 +60,48 @@ export function createAgentStreamState(): AgentStreamState {
     return {
         turnCount: 0,
         liveStatus: "",
+        completedTotalTokens: 0,
+        completedCacheRead: 0,
+        completedCostUsd: 0,
+        latestContextTokens: 0,
         inTextLine: false,
         streamedTextInMessage: false,
         currentTextLine: "",
         wroteAnything: false,
         lastWasStep: false,
     };
+}
+
+function parseUsageSample(raw: unknown): TurnUsageSample | undefined {
+    if (!raw || typeof raw !== "object") return undefined;
+    const u = raw as Record<string, unknown>;
+    const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+    const input = num(u.input);
+    const output = num(u.output);
+    const cacheRead = num(u.cacheRead);
+    const cacheWrite = num(u.cacheWrite);
+    const total = num(u.totalTokens) || (input + output + cacheRead + cacheWrite);
+    const ctx = input + cacheRead + cacheWrite;
+    const costObj = u.cost && typeof u.cost === "object" ? (u.cost as Record<string, unknown>) : undefined;
+    const costUsd = costObj ? num(costObj.total) : 0;
+    if (total === 0 && ctx === 0 && costUsd === 0) return undefined;
+    return {
+        contextTokens: ctx || total,
+        totalTokens: total,
+        cacheReadTokens: cacheRead,
+        costUsd,
+    };
+}
+
+/** Build a live snapshot of JobUsage from current stream state (undefined if no usage seen yet). */
+export function snapshotAgentUsage(state: AgentStreamState): JobUsage | undefined {
+    const active = state.activeTurnUsage;
+    const contextTokens = active?.contextTokens || state.latestContextTokens;
+    const totalTokens = state.completedTotalTokens + (active?.totalTokens ?? 0);
+    const cacheReadTokens = state.completedCacheRead + (active?.cacheReadTokens ?? 0);
+    const costUsd = state.completedCostUsd + (active?.costUsd ?? 0);
+    if (contextTokens === 0 && totalTokens === 0 && costUsd === 0) return undefined;
+    return { contextTokens, totalTokens, cacheReadTokens, costUsd };
 }
 
 /** Format milliseconds into a concise human duration ("420ms", "1.8s", "2m10s"). */
@@ -248,7 +300,12 @@ export function translateAgentLine(rawLine: string, state: AgentStreamState): st
 
         const type = typeof obj.type === "string" ? obj.type : "";
         switch (type) {
-            case "session":
+            case "session": {
+                if (typeof obj.id === "string" && obj.id.trim()) {
+                    state.sessionId = obj.id.trim();
+                }
+                return "";
+            }
             case "agent_start":
             case "turn_end":
                 return "";
@@ -270,6 +327,13 @@ export function translateAgentLine(rawLine: string, state: AgentStreamState): st
             }
 
             case "message_update": {
+                const liveSample = parseUsageSample(obj.usage);
+                if (liveSample) {
+                    state.activeTurnUsage = liveSample;
+                    if (liveSample.contextTokens > 0) {
+                        state.latestContextTokens = liveSample.contextTokens;
+                    }
+                }
                 const ev = obj.assistantMessageEvent as
                     | Record<string, unknown>
                     | undefined;
@@ -344,6 +408,16 @@ export function translateAgentLine(rawLine: string, state: AgentStreamState): st
             case "message_end": {
                 const msg = obj.message as Record<string, unknown> | undefined;
                 if (!msg || msg.role !== "assistant") return "";
+                const finalSample = parseUsageSample(msg.usage) ?? state.activeTurnUsage;
+                if (finalSample) {
+                    state.completedTotalTokens += finalSample.totalTokens;
+                    state.completedCacheRead += finalSample.cacheReadTokens;
+                    state.completedCostUsd += finalSample.costUsd;
+                    if (finalSample.contextTokens > 0) {
+                        state.latestContextTokens = finalSample.contextTokens;
+                    }
+                }
+                state.activeTurnUsage = undefined;
                 const stopReason =
                     typeof msg.stopReason === "string" ? msg.stopReason : "";
                 if (stopReason === "error" || stopReason === "aborted") {
@@ -478,6 +552,7 @@ export class AgentLogTranslator {
 
         const prevStatus = this.job.liveStatus;
         const prevTurns = this.job.turnCount;
+        const prevTokens = this.job.usage?.totalTokens ?? 0;
         let outChunks = "";
 
         try {
@@ -529,11 +604,19 @@ export class AgentLogTranslator {
         if (this.state.turnCount > 0) {
             this.job.turnCount = this.state.turnCount;
         }
+        if (this.state.sessionId && !this.job.sessionId) {
+            this.job.sessionId = this.state.sessionId;
+        }
+        const usage = snapshotAgentUsage(this.state);
+        if (usage) {
+            this.job.usage = usage;
+        }
 
         const changed =
             outChunks.length > 0 ||
             this.job.liveStatus !== prevStatus ||
-            this.job.turnCount !== prevTurns;
+            this.job.turnCount !== prevTurns ||
+            (this.job.usage?.totalTokens ?? 0) !== prevTokens;
 
         if (changed) {
             this.onChange?.();

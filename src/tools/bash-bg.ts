@@ -15,7 +15,7 @@ import { isTerminalStatus, type UiContext } from "../types.ts";
 import { killProcessTree, spawnWithFileOutput } from "../spawn.ts";
 import { add, createRunningJob, newJobId, logPathFor } from "../registry.ts";
 import {
-    assertJobSlot, detectBlockedSleep, isAutoBackgroundAllowed, isBlankCommand,
+    assertJobSlot, createShellRetry, detectBlockedSleep, isAutoBackgroundAllowed, isBlankCommand,
     requireExistingCwd, SLEEP_WAIT_GUIDANCE, startBackgroundJob,
 } from "../lifecycle.ts";
 import { textBlock } from "../format.ts";
@@ -63,8 +63,21 @@ export function registerBashBgTool(pi: ExtensionAPI, reg: BackgroundRegistry): v
             });
 
             const job = createRunningJob({
-                id, name: p.name, command: p.command, pid: spawned.pid,
-                logPath, toolCallId,
+                id,
+                name: p.name,
+                command: p.command,
+                cwd: ctx2.cwd,
+                pid: spawned.pid,
+                logPath,
+                toolCallId,
+                retry: createShellRetry({
+                    reg,
+                    pi,
+                    command: p.command,
+                    cwd: ctx2.cwd,
+                    name: p.name,
+                    shouldNotify: p.notify !== false,
+                }),
             });
             add(reg, job);
             const jobAc = startBackgroundJob({

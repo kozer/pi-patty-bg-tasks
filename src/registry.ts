@@ -8,7 +8,7 @@
 
 import { randomInt } from "node:crypto";
 import { statSync, unlinkSync } from "node:fs";
-import { formatDuration, jobLabel, oneLine } from "./format.ts";
+import { formatDuration, formatTokens, jobLabel, oneLine } from "./format.ts";
 import {
     EXPANDED_PREVIEW_LINES,
     isTerminalStatus,
@@ -74,6 +74,7 @@ export function createRunningJob(args: {
     id: string;
     command: string;
     prompt?: string;
+    cwd?: string;
     pid: number;
     logPath: string;
     rawLogPath?: string;
@@ -81,12 +82,14 @@ export function createRunningJob(args: {
     name?: string;
     kind?: JobKind;
     isBackgrounded?: boolean;
+    retry?: (ctx: UiContext) => Job;
 }): Job {
     return {
         id: args.id,
         name: args.name,
         command: args.command,
         prompt: args.prompt,
+        cwd: args.cwd,
         pid: args.pid,
         startTime: Date.now(),
         status: "running",
@@ -95,6 +98,7 @@ export function createRunningJob(args: {
         toolCallId: args.toolCallId,
         isBackgrounded: args.isBackgrounded ?? true,
         kind: args.kind,
+        retry: args.retry,
     };
 }
 
@@ -246,9 +250,11 @@ export function renderSidebar(reg: BackgroundRegistry, ctx: UiContext): void {
                 job.liveStatus || lastLine || "starting…",
                 PREVIEW_CHARS.progress
             );
-            const turns = job.turnCount ? ` t${job.turnCount}` : "";
+            const badgeParts = ["agent"];
+            if (job.turnCount) badgeParts.push(`t${job.turnCount}`);
+            if (job.usage?.contextTokens) badgeParts.push(formatTokens(job.usage.contextTokens));
             pills.push(
-                `${glyph} [agent${turns}] ${label} · ${progress} (${duration})`
+                `${glyph} [${badgeParts.join(" ")}] ${label} · ${progress} (${duration})`
             );
         } else {
             // Show the job's latest output line as live progress; fall back to the

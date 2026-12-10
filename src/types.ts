@@ -64,12 +64,25 @@ export const JOB_ID_PREFIX: Record<JobKind, string> = {
     agent: "a",
 };
 
+export interface JobUsage {
+    /** Latest turn's context size in tokens (input + cacheRead + cacheWrite). */
+    contextTokens: number;
+    /** Cumulative total tokens across completed turns + active turn. */
+    totalTokens: number;
+    /** Cumulative cache-read tokens. */
+    cacheReadTokens: number;
+    /** Cumulative cost in USD. */
+    costUsd: number;
+}
+
 export interface Job {
     id: string;
     name?: string;
     command: string;
     /** Full task prompt for `agent_bg` jobs (shown cleanly in the UI detail view). */
     prompt?: string;
+    /** Working directory the job was spawned in (used for info display and retry). */
+    cwd?: string;
     pid: number;
     startTime: number;
     status: JobStatus;
@@ -81,6 +94,12 @@ export interface Job {
     liveStatus?: string;
     /** Live turn counter for background agents. */
     turnCount?: number;
+    /** Live token/context/cost telemetry for background agents. */
+    usage?: JobUsage;
+    /** Child pi session id captured from `--mode json` header. */
+    sessionId?: string;
+    /** Re-launch callback for one-key Retry (`R`) on terminal jobs. */
+    retry?: (ctx: UiContext) => Job;
     proc?: ChildProcess;
     toolCallId: string;
     donePromise?: Promise<void>;

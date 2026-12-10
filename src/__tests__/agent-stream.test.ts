@@ -171,3 +171,90 @@ void describe("agent-stream — human-readable translation (never raw JSON)", ()
         assert.doesNotMatch(finalLog, /"code":"model_loading"/);
     });
 });
+
+import { snapshotAgentUsage } from "../agent-stream.ts";
+
+void describe("agent-stream — live & cumulative token/cost telemetry + sessionId", () => {
+    void it("tracks live mid-turn usage and commits cumulative totals across turns without double-counting", () => {
+        const state = createAgentStreamState();
+
+        translateAgentLine(
+            JSON.stringify({ type: "session", version: 3, id: "sess-xyz-123", cwd: "/tmp" }),
+            state
+        );
+        assert.equal(state.sessionId, "sess-xyz-123");
+
+        // Turn 1 live update
+        translateAgentLine(JSON.stringify({ type: "turn_start" }), state);
+        translateAgentLine(
+            JSON.stringify({
+                type: "message_update",
+                usage: {
+                    input: 1200,
+                    output: 300,
+                    cacheRead: 10000,
+                    cacheWrite: 0,
+                    totalTokens: 11500,
+                    cost: { total: 0.004 },
+                },
+                assistantMessageEvent: { type: "text_delta", delta: "Step 1" },
+            }),
+            state
+        );
+        const mid1 = snapshotAgentUsage(state)!;
+        assert.equal(mid1.contextTokens, 11200);
+        assert.equal(mid1.totalTokens, 11500);
+        assert.equal(mid1.costUsd, 0.004);
+
+        // Turn 1 finalized (slightly more output tokens — must NOT double-count mid1)
+        translateAgentLine(
+            JSON.stringify({
+                type: "message_end",
+                message: {
+                    role: "assistant",
+                    stopReason: "toolUse",
+                    content: [],
+                    usage: {
+                        input: 1200,
+                        output: 500,
+                        cacheRead: 10000,
+                        cacheWrite: 0,
+                        totalTokens: 11700,
+                        cost: { total: 0.005 },
+                    },
+                },
+            }),
+            state
+        );
+        const after1 = snapshotAgentUsage(state)!;
+        assert.equal(after1.totalTokens, 11700);
+        assert.equal(after1.costUsd, 0.005);
+
+        // Turn 2 finalized — accumulates onto turn 1 and updates contextTokens to turn 2's ctx
+        translateAgentLine(JSON.stringify({ type: "turn_start" }), state);
+        translateAgentLine(
+            JSON.stringify({
+                type: "message_end",
+                message: {
+                    role: "assistant",
+                    stopReason: "stop",
+                    content: [{ type: "text", text: "Done" }],
+                    usage: {
+                        input: 1500,
+                        output: 600,
+                        cacheRead: 25000,
+                        cacheWrite: 0,
+                        totalTokens: 27100,
+                        cost: { total: 0.012 },
+                    },
+                },
+            }),
+            state
+        );
+        const after2 = snapshotAgentUsage(state)!;
+        assert.equal(after2.contextTokens, 26500);
+        assert.equal(after2.totalTokens, 11700 + 27100);
+        assert.equal(after2.cacheReadTokens, 35000);
+        assert.ok(Math.abs(after2.costUsd - 0.017) < 1e-9);
+    });
+});

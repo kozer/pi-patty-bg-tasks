@@ -39,6 +39,7 @@ import {
 } from "../registry.ts";
 import {
     assertJobSlot,
+    createShellRetry,
     detectBlockedSleep,
     SLEEP_WAIT_GUIDANCE,
     isAutoBackgroundAllowed,
@@ -189,10 +190,12 @@ async function runForeground(args: {
     const job = createRunningJob({
         id,
         command,
+        cwd,
         pid: spawned.pid,
         logPath,
         toolCallId,
         isBackgrounded: false,
+        retry: createShellRetry({ reg, pi, command, cwd }),
     });
     // Foreground jobs are tracked for the sidebar / Ctrl+Shift+B but not counted
     // as "started" until they actually move to the background (see below).
@@ -334,9 +337,17 @@ function spawnBackground(args: {
         id,
         name: args.name,
         command: args.command,
+        cwd: args.cwd,
         pid: spawned.pid,
         logPath,
         toolCallId: args.toolCallId,
+        retry: createShellRetry({
+            reg: args.reg,
+            pi: args.pi,
+            command: args.command,
+            cwd: args.cwd,
+            name: args.name,
+        }),
     });
     add(args.reg, job);
     startBackgroundJob({ reg: args.reg, pi: args.pi, ctx: args.ctx, job, exit: spawned.exit });

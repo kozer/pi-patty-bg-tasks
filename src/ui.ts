@@ -24,7 +24,7 @@ import type {
 } from "./types.ts";
 import { isTerminalStatus, OUTPUT_PREVIEW_CHARS, PREVIEW_CHARS } from "./types.ts";
 import type { BackgroundRegistry } from "./state.ts";
-import { formatDuration, jobLabel, oneLine } from "./format.ts";
+import { formatCost, formatDuration, formatTokens, jobLabel, oneLine } from "./format.ts";
 import { terminateJobSilently } from "./lifecycle.ts";
 import { cleanupTerminal, forget, readLogTail, renderSidebar } from "./registry.ts";
 import { sanitizeDisplayLine } from "./output.ts";
@@ -280,6 +280,43 @@ function applyBold(theme: UiTheme, text: string): string {
     return typeof theme.bold === "function" ? theme.bold(text) : text;
 }
 
+/** Highlight case-insensitive occurrences of `query` on a plain line without breaking ANSI. */
+function highlightMatches(
+    raw: string,
+    query: string,
+    isCurrentLine: boolean,
+    theme: UiTheme
+): string {
+    if (!query) return colorizeOutputLine(raw, theme);
+    const lowerRaw = raw.toLowerCase();
+    const lowerQ = query.toLowerCase();
+    if (!lowerRaw.includes(lowerQ)) return colorizeOutputLine(raw, theme);
+
+    let out = "";
+    let pos = 0;
+    while (pos < raw.length) {
+        const idx = lowerRaw.indexOf(lowerQ, pos);
+        if (idx === -1) {
+            out += colorizeOutputLine(raw.slice(pos), theme);
+            break;
+        }
+        if (idx > pos) {
+            out += colorizeOutputLine(raw.slice(pos, idx), theme);
+        }
+        const seg = raw.slice(idx, idx + query.length);
+        const hi =
+            typeof theme.bg === "function"
+                ? theme.bg(
+                      isCurrentLine ? "searchMatchBg" : "selectedBg",
+                      applyBold(theme, theme.fg(isCurrentLine ? "searchMatchText" : "accent", seg))
+                  )
+                : applyBold(theme, theme.fg(isCurrentLine ? "warning" : "accent", seg));
+        out += hi;
+        pos = idx + query.length;
+    }
+    return out;
+}
+
 // ─── Interactive Live Overlay Component ──────────────────────────────────
 
 export class BackgroundTasksOverlay implements UiComponent {
@@ -289,6 +326,11 @@ export class BackgroundTasksOverlay implements UiComponent {
     private followTail = true;
     private tab: PreviewTab;
     private wrapLines = true;
+    private searchMode = false;
+    private searchQuery = "";
+    private searchMatches: number[] = [];
+    private searchMatchIdx = 0;
+    private pendingJumpToMatch = false;
     private confirmKillId: string | undefined;
     private notice: string | undefined;
     private lastRenderHeight = 20;
@@ -360,7 +402,7 @@ export class BackgroundTasksOverlay implements UiComponent {
         const sec = Math.floor(Date.now() / 1000);
         const hasRunning = jobs.some((j) => !isTerminalStatus(j.status));
         const key = [
-            jobs.map((j) => `${j.id}:${j.status}:${j.turnCount ?? 0}:${j.liveStatus ?? ""}`).join(","),
+            jobs.map((j) => `${j.id}:${j.status}:${j.turnCount ?? 0}:${j.usage?.totalTokens ?? 0}:${j.liveStatus ?? ""}`).join(","),
             sel?.id ?? "",
             logSize,
             hasRunning ? sec : 0,
@@ -436,6 +478,22 @@ export class BackgroundTasksOverlay implements UiComponent {
                 `Started:  ${new Date(job.startTime).toLocaleString()}`,
                 `Elapsed:  ${formatDuration(Date.now() - job.startTime)}`,
                 ...(job.turnCount ? [`Turns:    ${job.turnCount}`] : []),
+                ...(job.usage
+                    ? [
+                          `Context:  ${formatTokens(job.usage.contextTokens)} tokens` +
+                              (job.usage.totalTokens > 0
+                                  ? ` · total ${formatTokens(job.usage.totalTokens)}`
+                                  : "") +
+                              (job.usage.cacheReadTokens > 0 && job.usage.totalTokens > 0
+                                  ? ` (${Math.round((job.usage.cacheReadTokens / job.usage.totalTokens) * 100)}% cached)`
+                                  : ""),
+                      ]
+                    : []),
+                ...(job.usage && job.usage.costUsd > 0
+                    ? [`Cost:     ${formatCost(job.usage.costUsd)}`]
+                    : []),
+                ...(job.sessionId ? [`Session:  ${job.sessionId}`] : []),
+                ...(job.cwd ? [`Cwd:      ${job.cwd}`] : []),
                 ...(job.liveStatus ? [`Activity: ${job.liveStatus}`] : []),
                 `Log:      ${job.logPath}`,
             ];
@@ -591,10 +649,68 @@ export class BackgroundTasksOverlay implements UiComponent {
             return;
         }
 
+        // Interactive search input mode (`/`).
+        if (this.searchMode) {
+            if (data === "\u001b" || data === "\u001b[27u" || data === "\u0003") {
+                this.searchMode = false;
+                this.searchQuery = "";
+                this.searchMatches = [];
+                this.searchMatchIdx = 0;
+                this.tui.requestRender();
+                return;
+            }
+            if (data === "\r" || data === "\n") {
+                this.searchMode = false;
+                this.tui.requestRender();
+                return;
+            }
+            if (data === "\u007f" || data === "\u0008") {
+                this.searchQuery = this.searchQuery.slice(0, -1);
+                this.searchMatchIdx = 0;
+                this.pendingJumpToMatch = this.searchQuery.length > 0;
+                this.tui.requestRender();
+                return;
+            }
+            if (data === "\u0015") {
+                this.searchQuery = "";
+                this.searchMatches = [];
+                this.searchMatchIdx = 0;
+                this.tui.requestRender();
+                return;
+            }
+            // Append printable characters (ignore escape sequences / control keys).
+            if (!data.startsWith("\u001b")) {
+                const printable = [...data]
+                    .filter((ch) => {
+                        const cp = ch.codePointAt(0) ?? 0;
+                        return cp >= 32 && cp !== 127;
+                    })
+                    .join("");
+                if (printable) {
+                    this.searchQuery += printable;
+                    this.searchMatchIdx = 0;
+                    this.pendingJumpToMatch = true;
+                    this.tui.requestRender();
+                }
+            }
+            return;
+        }
+
         this.notice = undefined;
 
-        // Close: Esc or q or Ctrl+C
-        if (data === "\u001b" || data === "\u001b[27u" || data === "q" || data === "\u0003") {
+        // Esc clears an active search first; second Esc (or q / Ctrl+C) closes.
+        if (data === "\u001b" || data === "\u001b[27u") {
+            if (this.searchQuery) {
+                this.searchQuery = "";
+                this.searchMatches = [];
+                this.searchMatchIdx = 0;
+                this.tui.requestRender();
+                return;
+            }
+            this.done({ kind: "close" });
+            return;
+        }
+        if (data === "q" || data === "\u0003") {
             this.done({ kind: "close" });
             return;
         }
@@ -673,6 +789,56 @@ export class BackgroundTasksOverlay implements UiComponent {
             return;
         }
 
+        // Start in-overlay search (/)
+        if (data === "/") {
+            this.searchMode = true;
+            this.searchQuery = "";
+            this.searchMatches = [];
+            this.searchMatchIdx = 0;
+            this.tui.requestRender();
+            return;
+        }
+
+        // Next / previous search match (n / N)
+        if ((data === "n" || data === "N") && this.searchQuery) {
+            if (this.searchMatches.length > 0) {
+                const delta = data === "n" ? 1 : -1;
+                this.searchMatchIdx =
+                    (this.searchMatchIdx + delta + this.searchMatches.length) %
+                    this.searchMatches.length;
+                this.pendingJumpToMatch = true;
+            } else {
+                this.notice = `No matches for "${this.searchQuery}"`;
+            }
+            this.tui.requestRender();
+            return;
+        }
+
+        // One-key Retry (R) for finished/failed/killed jobs
+        if (data === "R" && sel) {
+            if (!isTerminalStatus(sel.status)) {
+                this.notice = "Still running (press x to kill first, then R to retry)";
+            } else if (!sel.retry) {
+                this.notice = "Retry is not available for this task";
+            } else {
+                try {
+                    const relaunched = sel.retry(this.ctx);
+                    this.selectedId = relaunched.id;
+                    this.tab = "output";
+                    this.followTail = true;
+                    this.previewScroll = 0;
+                    this.searchQuery = "";
+                    this.searchMatches = [];
+                    this.notice = `Retried → ${relaunched.id}`;
+                } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    this.notice = `Retry failed: ${truncatePlain(oneLine(msg), 60)}`;
+                }
+            }
+            this.tui.requestRender();
+            return;
+        }
+
         // Open selected job in full editor (e / Enter)
         if ((data === "e" || data === "\r" || data === "\n") && sel) {
             this.done({ kind: "editor", jobId: sel.id, tab: this.tab });
@@ -740,25 +906,42 @@ export class BackgroundTasksOverlay implements UiComponent {
         const topLine =
             accentBorder("╭─") + titleStyled + border("─".repeat(topFill) + "╮");
 
-        // Footer bar
-        let footerContent: string;
-        if (this.confirmKillId && sel) {
-            footerContent = theme.fg(
-                "warning",
-                ` Kill ${truncatePlain(jobLabel(sel), 30)} (${sel.id})? [y/N]`
-            );
-        } else if (this.notice) {
-            footerContent = theme.fg("accent", ` ${this.notice}`);
-        } else {
-            const helpFull =
-                " ↑/↓ task · u/d scroll · Tab prompt · w wrap · e editor · x kill · r remove · q close";
-            const helpShort = " ↑/↓ task · u/d scroll · Tab prompt · x kill · q close";
-            const chosen = visibleWidth(helpFull) <= innerWidth ? helpFull : helpShort;
-            footerContent = theme.fg("dim", chosen);
-        }
-        const footerRow =
-            border("│") + fitWidth(footerContent, innerWidth) + border("│");
         const bottomLine = border(`╰${"─".repeat(innerWidth)}╯`);
+        const buildFooterRow = (): string => {
+            let footerContent: string;
+            if (this.searchMode) {
+                const countInfo = !this.searchQuery
+                    ? "type to search · Enter confirm · Esc cancel"
+                    : this.searchMatches.length > 0
+                      ? `${this.searchMatchIdx + 1}/${this.searchMatches.length} matches · Enter confirm · Esc cancel`
+                      : "no matches · Esc cancel";
+                footerContent =
+                    theme.fg("accent", ` /${this.searchQuery}▌ `) +
+                    theme.fg(
+                        this.searchQuery && this.searchMatches.length === 0 ? "warning" : "dim",
+                        countInfo
+                    );
+            } else if (this.confirmKillId && sel) {
+                footerContent = theme.fg(
+                    "warning",
+                    ` Kill ${truncatePlain(jobLabel(sel), 30)} (${sel.id})? [y/N]`
+                );
+            } else if (this.notice) {
+                footerContent = theme.fg("accent", ` ${this.notice}`);
+            } else if (this.searchQuery) {
+                footerContent = theme.fg(
+                    "dim",
+                    ` Search "/${truncatePlain(this.searchQuery, 20)}": n/N next/prev · / new search · Esc clear`
+                );
+            } else {
+                const helpFull =
+                    " ↑/↓ task · / search · u/d scroll · Tab prompt · R retry · x kill · e editor · q close";
+                const helpShort = " ↑/↓ task · / search · Tab prompt · R retry · x kill · q close";
+                const chosen = visibleWidth(helpFull) <= innerWidth ? helpFull : helpShort;
+                footerContent = theme.fg("dim", chosen);
+            }
+            return border("│") + fitWidth(footerContent, innerWidth) + border("│");
+        };
 
         // Empty state
         if (jobs.length === 0 || !sel) {
@@ -769,7 +952,7 @@ export class BackgroundTasksOverlay implements UiComponent {
                 border("│") + fitWidth(emptyMsg, innerWidth) + border("│"),
                 border("│") + " ".repeat(innerWidth) + border("│"),
                 border(`├${"─".repeat(innerWidth)}┤`),
-                footerRow,
+                buildFooterRow(),
                 bottomLine,
             ];
         }
@@ -814,7 +997,7 @@ export class BackgroundTasksOverlay implements UiComponent {
             lines.push(border(`├${"─".repeat(innerWidth)}┤`));
         }
 
-        lines.push(footerRow);
+        lines.push(buildFooterRow());
         lines.push(bottomLine);
         return lines;
     }
@@ -886,12 +1069,15 @@ export class BackgroundTasksOverlay implements UiComponent {
         const innerW = Math.max(12, paneWidth - 2); // 1-col left/right padding
         const pad = (s: string) => ` ${fitWidth(s, innerW)} `;
 
-        // Header line 1: status + name/id + duration + turns
+        // Header line 1: status + duration + turns + live token/cost telemetry + name
         const icon = statusIcon(job);
         const dur = formatDuration(Date.now() - job.startTime);
-        const turns = job.turnCount ? ` · turn ${job.turnCount}` : "";
-        const exitStr = job.exitCode !== undefined ? ` · exit ${job.exitCode}` : "";
-        const statusStr = `${icon} ${job.status} (${dur}${turns}${exitStr})`;
+        const metaParts = [dur];
+        if (job.turnCount) metaParts.push(`t${job.turnCount}`);
+        if (job.usage?.contextTokens) metaParts.push(`${formatTokens(job.usage.contextTokens)} ctx`);
+        if (job.usage && job.usage.costUsd > 0) metaParts.push(formatCost(job.usage.costUsd));
+        if (job.exitCode !== undefined) metaParts.push(`exit ${job.exitCode}`);
+        const statusStr = `${icon} ${job.status} (${metaParts.join(" · ")})`;
         const titleBudget = Math.max(8, innerW - visibleWidth(statusStr) - 3);
         const shortName = truncatePlain(oneLine(jobLabel(job)), titleBudget);
         const header1 =
@@ -914,15 +1100,46 @@ export class BackgroundTasksOverlay implements UiComponent {
 
         const hasOutput = this.tab === "output" && this.readCachedLog(job).length > 0;
         const allLines = this.buildPreviewLines(job, innerW);
+
+        // Compute search matches across active preview lines.
+        const qLower = this.searchQuery.toLowerCase();
+        const matches: number[] = [];
+        if (qLower) {
+            for (let i = 0; i < allLines.length; i++) {
+                if (allLines[i].raw.toLowerCase().includes(qLower)) {
+                    matches.push(i);
+                }
+            }
+        }
+        this.searchMatches = matches;
+        if (matches.length === 0) {
+            this.searchMatchIdx = 0;
+        } else if (this.searchMatchIdx >= matches.length) {
+            this.searchMatchIdx = 0;
+        }
+
+        const activeMatchLine = matches.length > 0 ? matches[this.searchMatchIdx] : -1;
         const maxScroll = Math.max(0, allLines.length - viewportRows);
-        if (this.followTail && hasOutput) {
+
+        if (this.pendingJumpToMatch && activeMatchLine >= 0) {
+            this.pendingJumpToMatch = false;
+            this.followTail = false;
+            const target = Math.max(0, activeMatchLine - Math.floor(viewportRows / 3));
+            this.previewScroll = Math.min(target, maxScroll);
+        } else if (this.followTail && hasOutput) {
             this.previewScroll = maxScroll;
         } else {
             this.previewScroll = Math.max(0, Math.min(this.previewScroll, maxScroll));
-            if (hasOutput && this.previewScroll >= maxScroll && maxScroll > 0) {
+            if (hasOutput && !qLower && this.previewScroll >= maxScroll && maxScroll > 0) {
                 this.followTail = true;
             }
         }
+
+        const searchBadge = qLower
+            ? matches.length > 0
+                ? theme.fg("accent", `/${truncatePlain(this.searchQuery, 12)} (${this.searchMatchIdx + 1}/${matches.length}) `)
+                : theme.fg("warning", `/${truncatePlain(this.searchQuery, 12)} (0) `)
+            : "";
 
         const followBadge =
             this.tab !== "output"
@@ -935,7 +1152,7 @@ export class BackgroundTasksOverlay implements UiComponent {
                     );
         const wrapBadge = this.wrapLines ? "" : theme.fg("dim", " nowrap");
         const leftTabs = `${outTab} ${detTab}`;
-        const rightBadges = `${followBadge}${wrapBadge}`;
+        const rightBadges = `${searchBadge}${followBadge}${wrapBadge}`;
         const gap = Math.max(1, innerW - visibleWidth(leftTabs) - visibleWidth(rightBadges));
         const header2 = `${leftTabs}${" ".repeat(gap)}${rightBadges}`;
 
@@ -943,8 +1160,13 @@ export class BackgroundTasksOverlay implements UiComponent {
 
         const rows: string[] = [pad(header1), pad(header2), divider];
         const slice = allLines.slice(this.previewScroll, this.previewScroll + viewportRows);
-        for (const item of slice) {
-            rows.push(pad(item.styled));
+        for (let i = 0; i < slice.length; i++) {
+            const lineIdx = this.previewScroll + i;
+            const item = slice[i];
+            const rendered = qLower
+                ? highlightMatches(item.raw, this.searchQuery, lineIdx === activeMatchLine, theme)
+                : item.styled;
+            rows.push(pad(rendered));
         }
         while (rows.length < maxRows) {
             rows.push("");

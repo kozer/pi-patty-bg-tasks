@@ -158,7 +158,7 @@ Prefer slashes? Same powers, different door.
 | Command | Description |
 |---------|-------------|
 | `/bg` | Background the current process (same as Ctrl+Shift+B) |
-| `/bg-list` | Open the live background task preview overlay (`↑/↓` task, `u/d` scroll, `Tab`/`p` prompt/info, `w` wrap, `e` editor, `x` kill, `r` remove, `q`/`Esc` close) |
+| `/bg-list` | Open the live background task preview overlay (`↑/↓` task, `/` search (`n`/`N`), `u/d` scroll, `Tab`/`p` prompt/info, `R` retry, `w` wrap, `e` editor, `x` kill, `r` remove, `q`/`Esc` close) |
 | `/bg-expand` | Toggle expanded inline output previews under each running task pill |
 | `/bg-version` | Show the loaded extension version/path for reload diagnostics |
 

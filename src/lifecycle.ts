@@ -16,8 +16,8 @@ import {
     type UiContext,
 } from "./types.ts";
 import type { BackgroundRegistry } from "./state.ts";
-import { killProcessTree, type SpawnExit } from "./spawn.ts";
-import { atConcurrencyLimit, forget, renderSidebar } from "./registry.ts";
+import { killProcessTree, spawnWithFileOutput, type SpawnExit } from "./spawn.ts";
+import { add, atConcurrencyLimit, createRunningJob, forget, logPathFor, newJobId, renderSidebar } from "./registry.ts";
 import { watchStalls } from "./monitoring.ts";
 import { markNotified, sendTaskNotification } from "./notify.ts";
 
@@ -398,4 +398,49 @@ export function detectNonInteractive(
 ): boolean {
     if (!stdinIsTTY) return true;
     return argv.includes("-p") || argv.includes("--print");
+}
+
+// --- Shell retry helper --------------------------------------------------
+
+/** Build a reusable one-key Retry callback for a background shell job. */
+export function createShellRetry(args: {
+    reg: BackgroundRegistry;
+    pi: ExtensionAPI;
+    command: string;
+    cwd: string;
+    name?: string;
+    shouldNotify?: boolean;
+}): (ctx: UiContext) => Job {
+    const retry = (ctx: UiContext): Job => {
+        requireExistingCwd(args.cwd);
+        assertJobSlot(args.reg);
+        const id = newJobId("shell", args.reg);
+        const logPath = logPathFor(id);
+        const spawned = spawnWithFileOutput({
+            command: args.command,
+            cwd: args.cwd,
+            logPath,
+        });
+        const job = createRunningJob({
+            id,
+            name: args.name,
+            command: args.command,
+            cwd: args.cwd,
+            pid: spawned.pid,
+            logPath,
+            toolCallId: `retry-${id}`,
+            retry,
+        });
+        add(args.reg, job);
+        startBackgroundJob({
+            reg: args.reg,
+            pi: args.pi,
+            ctx,
+            job,
+            exit: spawned.exit,
+            shouldNotify: args.shouldNotify,
+        });
+        return job;
+    };
+    return retry;
 }

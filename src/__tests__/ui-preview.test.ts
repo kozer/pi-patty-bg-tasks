@@ -315,3 +315,192 @@ void describe("proc-info & empty-log preview fallback", () => {
         overlay.dispose();
     });
 });
+
+void describe("overlay — telemetry, in-overlay search (/ n N Esc), and one-key Retry (R)", () => {
+    void it("renders token/cost telemetry in agent sidebar pill, overlay header, and Prompt/Info tab", () => {
+        const reg = new BackgroundRegistry();
+        const logPath = tmpLog("tele.log", "▸ bash: curl -s https://api.example.com\n");
+        const job = createRunningJob({
+            id: "a77777777",
+            name: "Telemetry agent",
+            command: "pi -p (background agent)",
+            prompt: "Research telemetry options",
+            cwd: "/tmp/demo",
+            pid: 999777,
+            logPath,
+            toolCallId: "t-tele",
+            kind: "agent",
+        });
+        job.turnCount = 4;
+        job.sessionId = "sess-777";
+        job.usage = {
+            contextTokens: 28_400,
+            totalTokens: 64_000,
+            cacheReadTokens: 48_000,
+            costUsd: 0.025,
+        };
+        add(reg, job);
+
+        const { ctx, getWidget } = makeCtx();
+        renderSidebar(reg, ctx);
+        assert.match(getWidget()?.[0] ?? "", /\[agent t4 28\.4k\]/);
+        stopSidebarTicker(reg);
+
+        const tui: UiTui = { requestRender() {}, terminal: { columns: 118, rows: 28 } };
+        const overlay = new BackgroundTasksOverlay({
+            reg,
+            ctx,
+            tui,
+            theme: plainTheme,
+            done: () => {},
+        });
+        const outView = overlay.render(118).map(stripAnsi).join("\n");
+        assert.match(outView, /t4 · 28\.4k ctx · \$0\.025/);
+
+        overlay.handleInput("\t");
+        const infoView = overlay.render(118).map(stripAnsi).join("\n");
+        assert.match(infoView, /Context:\s+28\.4k tokens · total 64\.0k \(75% cached\)/);
+        assert.match(infoView, /Cost:\s+\$0\.025/);
+        overlay.handleInput("d");
+        const infoScrolled = overlay.render(118).map(stripAnsi).join("\n");
+        assert.match(infoView + "\n" + infoScrolled, /Session:\s+sess-777/);
+        assert.match(infoView + "\n" + infoScrolled, /Cwd:\s+\/tmp\/demo/);
+        overlay.dispose();
+    });
+
+    void it("supports live in-overlay search (/ query, Enter, n/N, Esc clear -> second Esc close)", () => {
+        const reg = new BackgroundRegistry();
+        const lines = Array.from({ length: 45 }, (_, i) =>
+            i === 4
+                ? "alpha error: connection refused"
+                : i === 22
+                  ? "beta ERROR: model_loading"
+                  : i === 41
+                    ? "gamma error: timeout"
+                    : `normal log line ${i + 1}`
+        ).join("\n") + "\n";
+        const logPath = tmpLog("search.log", lines);
+        const job = createRunningJob({
+            id: "b55555555",
+            name: "Searchable job",
+            command: "run-tests",
+            pid: 999555,
+            logPath,
+            toolCallId: "t-search",
+            kind: "shell",
+        });
+        add(reg, job);
+
+        const { ctx } = makeCtx();
+        let closed: unknown;
+        const tui: UiTui = { requestRender() {}, terminal: { columns: 112, rows: 24 } };
+        const overlay = new BackgroundTasksOverlay({
+            reg,
+            ctx,
+            tui,
+            theme: plainTheme,
+            done: (r) => { closed = r; },
+        });
+        overlay.render(112);
+
+        // Press '/' and type "error"
+        overlay.handleInput("/");
+        for (const ch of "error") overlay.handleInput(ch);
+        const typingView = overlay.render(112);
+        for (const l of typingView) {
+            assert.ok(visibleWidth(l) <= 112, `overflow in search mode: ${stripAnsi(l)}`);
+        }
+        const typingText = typingView.map(stripAnsi).join("\n");
+        assert.match(typingText, /\/error▌/);
+        assert.match(typingText, /1\/3 matches/);
+        assert.match(typingText, /alpha error: connection refused/);
+
+        // Confirm with Enter, then jump to match 2/3 with 'n' and 3/3 with 'n'
+        overlay.handleInput("\r");
+        overlay.handleInput("n");
+        const m2Text = overlay.render(112).map(stripAnsi).join("\n");
+        assert.match(m2Text, /\/error \(2\/3\)/);
+        assert.match(m2Text, /beta ERROR: model_loading/);
+
+        overlay.handleInput("n");
+        const m3Text = overlay.render(112).map(stripAnsi).join("\n");
+        assert.match(m3Text, /\/error \(3\/3\)/);
+        assert.match(m3Text, /gamma error: timeout/);
+
+        // Jump backwards with 'N'
+        overlay.handleInput("N");
+        assert.match(overlay.render(112).map(stripAnsi).join("\n"), /\/error \(2\/3\)/);
+
+        // First Esc clears search without closing overlay
+        overlay.handleInput("\u001b");
+        assert.equal(closed, undefined);
+        assert.doesNotMatch(overlay.render(112).map(stripAnsi).join("\n"), /\/error \(/);
+
+        // Second Esc closes overlay
+        overlay.handleInput("\u001b");
+        assert.deepEqual(closed, { kind: "close" });
+        overlay.dispose();
+    });
+
+    void it("supports one-key Retry (R) on terminal jobs and refuses while still running", () => {
+        const reg = new BackgroundRegistry();
+        const log1 = tmpLog("retry-old.log", "✗ 503: The model is still loading.\n");
+        const log2 = tmpLog("retry-new.log", "▸ bash: echo retried\n");
+        let retriedCount = 0;
+
+        const failedJob = createRunningJob({
+            id: "a88888881",
+            name: "YT research",
+            command: "pi -p (background agent)",
+            prompt: "Research YT bots",
+            pid: 999881,
+            logPath: log1,
+            toolCallId: "t-old",
+            kind: "agent",
+            retry: () => {
+                retriedCount++;
+                const next = createRunningJob({
+                    id: "a88888882",
+                    name: "YT research",
+                    command: "pi -p (background agent)",
+                    prompt: "Research YT bots",
+                    pid: 999882,
+                    logPath: log2,
+                    toolCallId: "t-new",
+                    kind: "agent",
+                });
+                add(reg, next);
+                return next;
+            },
+        });
+        add(reg, failedJob);
+
+        const { ctx } = makeCtx();
+        const tui: UiTui = { requestRender() {}, terminal: { columns: 112, rows: 24 } };
+        const overlay = new BackgroundTasksOverlay({
+            reg,
+            ctx,
+            tui,
+            theme: plainTheme,
+            done: () => {},
+        });
+
+        // While running, 'R' must NOT double-spawn.
+        overlay.handleInput("R");
+        assert.equal(retriedCount, 0);
+        assert.match(overlay.render(112).map(stripAnsi).join("\n"), /Still running/);
+
+        // Mark failed (and evicted into recentTerminal, matching real lifecycle).
+        failedJob.status = "failed";
+        failedJob.exitCode = 1;
+        forget(reg, failedJob);
+
+        // Press 'R' — retries and switches selection to the new running job!
+        overlay.handleInput("R");
+        assert.equal(retriedCount, 1);
+        const afterRetry = overlay.render(112).map(stripAnsi).join("\n");
+        assert.match(afterRetry, /Retried → a88888882/);
+        assert.match(afterRetry, /▸ bash: echo retried/);
+        overlay.dispose();
+    });
+});
