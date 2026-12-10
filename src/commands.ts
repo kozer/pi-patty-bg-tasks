@@ -2,7 +2,8 @@
  * Slash command registration.
  *
  *   - /bg: same as Ctrl+Shift+B — background the foreground process
- *   - /bg-list: open the interactive background task manager
+ *   - /bg-list: open the interactive live background task preview overlay
+ *   - /bg-expand: toggle expanded inline previews in the above-editor widget
  *   - /bg-version: show the loaded extension version/path
  */
 
@@ -15,7 +16,9 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { BackgroundRegistry } from "./state.ts";
 import { takeControl, type ControlContext } from "./lifecycle.ts";
+import { toggleSidebarExpanded } from "./registry.ts";
 import { openBgListPanel } from "./ui.ts";
+import type { UiContext } from "./types.ts";
 
 const packageJsonPath = fileURLToPath(new URL("../package.json", import.meta.url));
 const packageRoot = dirname(packageJsonPath);
@@ -33,9 +36,22 @@ export function registerCommands(
     });
 
     pi.registerCommand("bg-list", {
-        description: "Open the interactive background task manager",
+        description: "Open the interactive live background task preview overlay",
         handler: async (_args, ctx: ExtensionCommandContext) => {
-            await openBgListPanel(reg, ctx);
+            await openBgListPanel(reg, ctx as unknown as UiContext);
+        },
+    });
+
+    pi.registerCommand("bg-expand", {
+        description: "Toggle expanded inline previews for running background tasks",
+        handler: async (_args, ctx: ExtensionCommandContext) => {
+            const expanded = toggleSidebarExpanded(reg, ctx as unknown as UiContext);
+            ctx.ui.notify(
+                expanded
+                    ? "Background task previews expanded"
+                    : "Background task previews collapsed",
+                "info"
+            );
         },
     });
 

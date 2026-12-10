@@ -58,7 +58,7 @@ export function spawnWithFileOutput(args: {
             stdio: ["ignore", outFd, errFd],
             cwd: args.cwd,
             detached: true,
-            env: { ...process.env },
+            env: { PYTHONUNBUFFERED: "1", ...process.env },
         });
     } finally {
         closeSync(outFd);

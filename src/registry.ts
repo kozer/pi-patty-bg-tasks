@@ -8,8 +8,9 @@
 
 import { randomInt } from "node:crypto";
 import { statSync, unlinkSync } from "node:fs";
-import { formatDuration, jobLabel } from "./format.ts";
+import { formatDuration, jobLabel, oneLine } from "./format.ts";
 import {
+    EXPANDED_PREVIEW_LINES,
     isTerminalStatus,
     JOB_ID_PREFIX,
     MAX_CONCURRENT_JOBS,
@@ -20,7 +21,7 @@ import {
     type UiContext,
 } from "./types.ts";
 import type { BackgroundRegistry } from "./state.ts";
-import { readBoundedTail, readLastLine } from "./output.ts";
+import { readBoundedTail, readLastLine, readLastLines } from "./output.ts";
 
 // --- ID generation -------------------------------------------------------
 
@@ -59,6 +60,11 @@ export function errPathFor(jobId: string): string {
     return `${LOG_DIR}/${jobId}.err`;
 }
 
+/** Raw JSON-event stream path for `agent_bg` (translated into `logPathFor`, never shown raw). */
+export function rawLogPathFor(jobId: string): string {
+    return `${LOG_DIR}/${jobId}.events.jsonl`;
+}
+
 /**
  * Build a fresh running Job. Centralizes the Job shape so the new `kind`/`stop`
  * fields (and any future additions) don't drift across the bash/bash_bg/
@@ -67,8 +73,10 @@ export function errPathFor(jobId: string): string {
 export function createRunningJob(args: {
     id: string;
     command: string;
+    prompt?: string;
     pid: number;
     logPath: string;
+    rawLogPath?: string;
     toolCallId: string;
     name?: string;
     kind?: JobKind;
@@ -78,10 +86,12 @@ export function createRunningJob(args: {
         id: args.id,
         name: args.name,
         command: args.command,
+        prompt: args.prompt,
         pid: args.pid,
         startTime: Date.now(),
         status: "running",
         logPath: args.logPath,
+        rawLogPath: args.rawLogPath,
         toolCallId: args.toolCallId,
         isBackgrounded: args.isBackgrounded ?? true,
         kind: args.kind,
@@ -151,8 +161,8 @@ export function cleanupTerminal(reg: BackgroundRegistry): {
     let purged = 0;
     let bytes = 0;
     const deletedLogs = new Set<string>();
-    const deleteOnce = (logPath: string): number => {
-        if (deletedLogs.has(logPath)) return 0;
+    const deleteOnce = (logPath: string | undefined): number => {
+        if (!logPath || deletedLogs.has(logPath)) return 0;
         deletedLogs.add(logPath);
         return deleteLogFile(logPath);
     };
@@ -162,6 +172,7 @@ export function cleanupTerminal(reg: BackgroundRegistry): {
         if (isTerminalStatus(job.status)) {
             idsToRemove.push(id);
             bytes += deleteOnce(job.logPath);
+            bytes += deleteOnce(job.rawLogPath);
             purged++;
         }
     }
@@ -171,6 +182,7 @@ export function cleanupTerminal(reg: BackgroundRegistry): {
     // The recent-terminal ring is all terminal jobs too — sweep their logs.
     for (const job of reg.recentTerminal) {
         bytes += deleteOnce(job.logPath);
+        bytes += deleteOnce(job.rawLogPath);
         purged++;
     }
     reg.recentTerminal.length = 0;
@@ -189,6 +201,23 @@ function deleteLogFile(logPath: string): number {
 
 // ─── Sidebar rendering ───────────────────────────────────────────────────
 
+const AGENT_LABEL_MAX_CHARS = 48;
+const EXPANDED_LINE_MAX_CHARS = 92;
+
+function clipPillText(text: string, max: number): string {
+    const clean = oneLine(text);
+    if (clean.length <= max) return clean;
+    return `${clean.slice(0, Math.max(1, max - 1))}…`;
+}
+
+/** Toggle expanded inline log previews for running jobs in the above-editor widget. */
+export function toggleSidebarExpanded(reg: BackgroundRegistry, ctx: UiContext): boolean {
+    reg.sidebarExpanded = !reg.sidebarExpanded;
+    reg.lastSidebarContent = undefined;
+    renderSidebar(reg, ctx);
+    return reg.sidebarExpanded;
+}
+
 /**
  * Render the pill-bar status widget and aggregate status-bar text, and keep a
  * 1 Hz ticker running while any job is alive so the durations stay live (the
@@ -199,6 +228,7 @@ export function renderSidebar(reg: BackgroundRegistry, ctx: UiContext): void {
     const pills: string[] = [];
     let runningCount = 0;
     const runningLogs = new Set<string>();
+    const theme = ctx.ui.theme;
 
     for (const job of reg.jobs.values()) {
         // Terminal jobs render no pill: their outcome is always surfaced by a
@@ -208,20 +238,49 @@ export function renderSidebar(reg: BackgroundRegistry, ctx: UiContext): void {
         runningLogs.add(job.logPath);
         const duration = formatDuration(Date.now() - job.startTime);
         const glyph = job.kind === "monitor" ? "◉" : "▶";
-        // Show the job's latest output line as live progress; fall back to the
-        // command until there's any output. Re-read each tick by the ticker.
-        const progress = sidebarLastLine(job.logPath) || job.command;
-        pills.push(
-            `${glyph} ${jobLabel(job)}: ${progress.slice(0, PREVIEW_CHARS.progress)} (${duration})`
-        );
+        const lastLine = sidebarLastLine(job.logPath);
+
+        if (job.kind === "agent") {
+            const label = clipPillText(jobLabel(job), AGENT_LABEL_MAX_CHARS);
+            const progress = clipPillText(
+                job.liveStatus || lastLine || "starting…",
+                PREVIEW_CHARS.progress
+            );
+            const turns = job.turnCount ? ` t${job.turnCount}` : "";
+            pills.push(
+                `${glyph} [agent${turns}] ${label} · ${progress} (${duration})`
+            );
+        } else {
+            // Show the job's latest output line as live progress; fall back to the
+            // command until there's any output. Re-read each tick by the ticker.
+            const progress = job.liveStatus || lastLine || job.command;
+            pills.push(
+                `${glyph} ${jobLabel(job)}: ${progress.slice(0, PREVIEW_CHARS.progress)} (${duration})`
+            );
+        }
+
+        if (reg.sidebarExpanded) {
+            const previewLines = sidebarPreviewLines(job.logPath, EXPANDED_PREVIEW_LINES);
+            if (previewLines.length === 0) {
+                const waiting = job.liveStatus || "waiting for output…";
+                pills.push(theme.fg("muted", `  │ ${clipPillText(waiting, EXPANDED_LINE_MAX_CHARS)}`));
+            } else {
+                for (const line of previewLines) {
+                    pills.push(theme.fg("muted", `  │ ${clipPillText(line, EXPANDED_LINE_MAX_CHARS)}`));
+                }
+            }
+        }
     }
 
     // Drop progress-cache entries for logs no longer tracked.
     for (const key of sidebarLineCache.keys()) {
         if (!runningLogs.has(key)) sidebarLineCache.delete(key);
     }
+    for (const key of sidebarPreviewCache.keys()) {
+        if (!runningLogs.has(key)) sidebarPreviewCache.delete(key);
+    }
 
-    if (pills.length === 0) {
+    if (runningCount === 0) {
         stopSidebarTicker(reg);
         if (reg.lastSidebarContent !== undefined) {
             reg.lastSidebarContent = undefined;
@@ -230,6 +289,14 @@ export function renderSidebar(reg: BackgroundRegistry, ctx: UiContext): void {
         }
         return;
     }
+
+    const expandWord = reg.sidebarExpanded ? "collapse" : "expand";
+    pills.push(
+        theme.fg(
+            "dim",
+            `  shift+↓ / ctrl+shift+j preview · ctrl+shift+e ${expandWord}`
+        )
+    );
 
     const parts = [`${runningCount} running`];
     if (reg.completedCount > 0) parts.push(`${reg.completedCount} done`);
@@ -240,7 +307,7 @@ export function renderSidebar(reg: BackgroundRegistry, ctx: UiContext): void {
     if (key !== reg.lastSidebarContent) {
         reg.lastSidebarContent = key;
         ctx.ui.setWidget("background-jobs", pills);
-        ctx.ui.setStatus("background-jobs", ctx.ui.theme.fg("accent", statusText));
+        ctx.ui.setStatus("background-jobs", theme.fg("accent", statusText));
     }
 
     // The 1 Hz ticker exists to keep running-job durations live; with no
@@ -267,6 +334,25 @@ function sidebarLastLine(logPath: string): string {
     const lastLine = readLastLine(logPath);
     sidebarLineCache.set(logPath, { size, lastLine });
     return lastLine;
+}
+
+const sidebarPreviewCache = new Map<string, { size: number; maxLines: number; lines: string[] }>();
+
+function sidebarPreviewLines(logPath: string, maxLines: number): string[] {
+    let size: number;
+    try {
+        size = statSync(logPath).size;
+    } catch {
+        sidebarPreviewCache.delete(logPath);
+        return [];
+    }
+    const cached = sidebarPreviewCache.get(logPath);
+    if (cached && cached.size === size && cached.maxLines === maxLines) {
+        return cached.lines;
+    }
+    const lines = readLastLines(logPath, maxLines);
+    sidebarPreviewCache.set(logPath, { size, maxLines, lines });
+    return lines;
 }
 
 /** Start the live-duration ticker if not already running. */

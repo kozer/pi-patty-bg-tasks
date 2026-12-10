@@ -2,7 +2,8 @@
  * Keyboard shortcut registration.
  *
  *   - Ctrl+Shift+B: move the foreground bash to background
- *   - Ctrl+Shift+J / Shift+Down: open the background task manager
+ *   - Ctrl+Shift+J / Shift+Down: open the live background task preview overlay
+ *   - Ctrl+Shift+E: toggle expanded inline previews in the above-editor widget
  *   - Ctrl+Shift+X: kill the most recent running job
  *
  * Note: Ctrl+B is reserved by pi for `tui.editor.cursorLeft` (built-in
@@ -18,9 +19,10 @@ import {
     terminateJobSilently,
     type ControlContext,
 } from "./lifecycle.ts";
-import { renderSidebar } from "./registry.ts";
+import { renderSidebar, toggleSidebarExpanded } from "./registry.ts";
 import { jobLabel } from "./format.ts";
 import { openBgListPanel } from "./ui.ts";
+import type { UiContext } from "./types.ts";
 
 /** Register all shortcuts. */
 export function registerShortcuts(
@@ -35,13 +37,26 @@ export function registerShortcuts(
     });
 
     pi.registerShortcut("ctrl+shift+j", {
-        description: "Open background task manager",
-        handler: async (ctx) => openBgListPanel(reg, ctx),
+        description: "Open live background task preview overlay",
+        handler: async (ctx) => openBgListPanel(reg, ctx as unknown as UiContext),
     });
 
     pi.registerShortcut("shift+down", {
-        description: "Open background task manager",
-        handler: async (ctx) => openBgListPanel(reg, ctx),
+        description: "Open live background task preview overlay",
+        handler: async (ctx) => openBgListPanel(reg, ctx as unknown as UiContext),
+    });
+
+    pi.registerShortcut("ctrl+shift+e", {
+        description: "Toggle expanded inline previews for background tasks",
+        handler: async (ctx) => {
+            const expanded = toggleSidebarExpanded(reg, ctx as unknown as UiContext);
+            ctx.ui.notify(
+                expanded
+                    ? "Background task previews expanded"
+                    : "Background task previews collapsed",
+                "info"
+            );
+        },
     });
 
     pi.registerShortcut("ctrl+shift+x", {
@@ -80,6 +95,6 @@ async function handleCtrlX(
 
     const target = running[0];
     terminateJobSilently(reg, target);
-    renderSidebar(reg, ctx);
+    renderSidebar(reg, ctx as unknown as UiContext);
     ctx.ui.notify(`Killed ${jobLabel(target)}`, "info");
 }

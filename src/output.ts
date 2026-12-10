@@ -40,6 +40,15 @@ const ANSI_OSC = /\u001b\][\s\S]*?(?:\u0007|\u001b\\)/g;
 // Remaining C0/C1 control chars and DEL (newlines handled by the split).
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 
+/** Strip ANSI escapes and stray control characters from a single display line. */
+export function sanitizeDisplayLine(line: string): string {
+    return line
+        .replace(ANSI_CSI, "")
+        .replace(ANSI_OSC, "")
+        .replace(CONTROL_CHARS, "")
+        .replace(/\t/g, " ");
+}
+
 /**
  * The last non-empty line of a log's tail, ANSI-stripped — used to show live
  * progress in the sidebar. Reads only the trailing bytes (cheap per tick), and
@@ -47,14 +56,40 @@ const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
  * there's no output yet.
  */
 export function readLastLine(logPath: string, scanBytes = 2_048): string {
+    const lines = readLastLines(logPath, 1, scanBytes);
+    return lines[0] ?? "";
+}
+
+/**
+ * Up to `maxLines` recent non-empty lines from a log's tail, ANSI-stripped and
+ * in chronological order (oldest → newest). Collapses `\r` progress-bar redraws
+ * to their final segment per line. Returns [] when there is no output yet.
+ */
+export function readLastLines(
+    logPath: string,
+    maxLines: number,
+    scanBytes = 8_192
+): string[] {
+    if (maxLines <= 0) return [];
     const tail = readBoundedTail(logPath, scanBytes);
-    if (tail === "(no output yet)") return "";
-    const lines = tail.replace(ANSI_CSI, "").replace(ANSI_OSC, "").split(/[\r\n]+/);
-    for (let i = lines.length - 1; i >= 0; i--) {
-        const line = lines[i].replace(CONTROL_CHARS, "").replace(/\t/g, " ").trim();
-        if (line.length > 0) return line;
+    if (tail === "(no output yet)") return [];
+    const rawLines = tail.replace(ANSI_CSI, "").replace(ANSI_OSC, "").split("\n");
+    const collected: string[] = [];
+    for (let i = rawLines.length - 1; i >= 0 && collected.length < maxLines; i--) {
+        // Collapse \r progress-bar redraws inside one line to the final non-empty segment.
+        const segs = rawLines[i].split("\r");
+        let picked = "";
+        for (let j = segs.length - 1; j >= 0; j--) {
+            const cleaned = segs[j].replace(CONTROL_CHARS, "").replace(/\t/g, " ").trim();
+            if (cleaned.length > 0) {
+                picked = cleaned;
+                break;
+            }
+        }
+        if (picked.length > 0) collected.push(picked);
     }
-    return "";
+    collected.reverse();
+    return collected;
 }
 
 /**

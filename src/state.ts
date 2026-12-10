@@ -26,4 +26,6 @@ export class BackgroundRegistry {
     sidebarTimer: NodeJS.Timeout | undefined = undefined;
     /** Last rendered sidebar content — used to skip redundant widget updates. */
     lastSidebarContent: string | undefined = undefined;
+    /** When true, the above-editor widget expands each running job with live tail lines. */
+    sidebarExpanded = false;
 }

@@ -2,14 +2,16 @@
  * `agent_bg` tool — runs a separate `pi -p` process in the background.
  *
  * Builds a continuity prompt from the current session's first user prompt and
- * latest assistant message, then spawns a detached `pi -p` process with the
- * same model. Output is written to the job log and surfaced live via progress
- * streaming; completion is reported with a background-job notification.
+ * latest assistant message, then spawns a detached `pi -p --mode json` process
+ * with the same model. The raw JSON event stream is incrementally translated
+ * into clean, human-readable progress + assistant output in `job.logPath` so
+ * live tool calls and streaming prose appear in real time (never raw JSON).
  */
 
 import { execSync } from "node:child_process";
-import { unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { dirname } from "node:path";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "@earendil-works/pi-ai";
 import type { BackgroundRegistry } from "../state.ts";
@@ -19,10 +21,18 @@ import {
     requireExistingCwd as requireCwd,
     startBackgroundJob,
 } from "../lifecycle.ts";
-import { add, createRunningJob, newJobId, logPathFor } from "../registry.ts";
+import {
+    add,
+    createRunningJob,
+    logPathFor,
+    newJobId,
+    rawLogPathFor,
+    renderSidebar,
+} from "../registry.ts";
 import { spawnWithFileOutput, type SpawnResult } from "../spawn.ts";
 import { streamLog } from "../output.ts";
 import { textBlock } from "../format.ts";
+import { AgentLogTranslator } from "../agent-stream.ts";
 
 /** Resolve the full path to the pi binary, memoised for the session. */
 let cachedPiBinary: string | undefined;
@@ -104,6 +114,7 @@ export function registerAgentBgTool(pi: ExtensionAPI, reg: BackgroundRegistry): 
 
             const id = newJobId("agent", reg);
             const logPath = logPathFor(id);
+            const rawLogPath = rawLogPathFor(id);
 
             // The prompt, truncated for display — doubles as the job name so
             // notifications and the jobs list name the actual task.
@@ -125,11 +136,15 @@ export function registerAgentBgTool(pi: ExtensionAPI, reg: BackgroundRegistry): 
             const promptFile = `${tmpdir()}/pi-bg-prompt-${id}.md`;
             writeFileSync(promptFile, promptContent);
 
+            // Pre-create the clean human-readable log so tailers/UI always find it.
+            mkdirSync(dirname(logPath), { recursive: true });
+            writeFileSync(logPath, "");
+
             const model = ctx.model;
             const modelArg = model ? `${model.provider}/${model.id}` : undefined;
             const piBin = resolvePiBinary();
             const spawnArgs = [
-                "-p", "--mode", "text",
+                "-p", "--mode", "json",
                 ...(modelArg ? ["--model", modelArg] : []),
                 `@${promptFile}`,
             ];
@@ -140,26 +155,56 @@ export function registerAgentBgTool(pi: ExtensionAPI, reg: BackgroundRegistry): 
                     file: piBin,
                     fileArgs: spawnArgs,
                     cwd,
-                    logPath,
+                    logPath: rawLogPath,
                 });
             } catch (err) {
                 try { unlinkSync(promptFile); } catch { /* already gone */ }
+                try { unlinkSync(logPath); } catch { /* already gone */ }
                 throw err;
             }
 
             const job = createRunningJob({
-                id, name: promptLabel, command: `pi -p (background agent)`, pid: spawned.pid,
-                logPath, toolCallId, kind: "agent",
+                id,
+                name: promptLabel,
+                command: "pi -p (background agent)",
+                prompt: p.prompt,
+                pid: spawned.pid,
+                logPath,
+                rawLogPath,
+                toolCallId,
+                kind: "agent",
             });
             add(reg, job);
 
-            // Progress streaming — surface agent output via onUpdate.
+            const translator = new AgentLogTranslator({
+                rawLogPath,
+                job,
+                onChange: () => {
+                    try {
+                        renderSidebar(reg, ctx);
+                    } catch {
+                        /* ctx may be stale */
+                    }
+                },
+            });
+            translator.start();
+
+            // Progress streaming — surface clean human-readable output via onUpdate.
             const progressPoller = streamLog(logPath, onUpdate);
             const jobAc = startBackgroundJob({
                 reg, pi, ctx, job, exit: spawned.exit,
-                onExit: () => { try { unlinkSync(promptFile); } catch { /* already gone */ } },
+                onExit: () => {
+                    translator.flush();
+                    translator.stop();
+                    try { unlinkSync(promptFile); } catch { /* already gone */ }
+                    try { unlinkSync(rawLogPath); } catch { /* already gone */ }
+                },
             });
-            jobAc.signal.addEventListener("abort", () => progressPoller.stop(), { once: true });
+            jobAc.signal.addEventListener("abort", () => {
+                translator.flush();
+                translator.stop();
+                progressPoller.stop();
+            }, { once: true });
 
             return {
                 content: [textBlock(

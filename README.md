@@ -146,8 +146,9 @@ Keep your hands on the keyboard.
 | Shortcut | Action |
 |----------|--------|
 | **Ctrl+Shift+B** | Background all running foreground commands — agent keeps working (Claude Code's Ctrl+B; pi reserves Ctrl+B itself for editor cursor-left). Inside tmux without extended-keys, use `/bg` instead. |
-| **Ctrl+Shift+J** | Open the background task manager |
-| **Shift+Down** | Open the background task manager |
+| **Ctrl+Shift+J** | Open the live background task preview overlay (split list + live output / full prompt) |
+| **Shift+Down** | Open the live background task preview overlay |
+| **Ctrl+Shift+E** | Toggle expanded inline output previews under each running task pill |
 | **Ctrl+Shift+X** | Kill the most recent running job |
 
 ## Commands
@@ -157,7 +158,8 @@ Prefer slashes? Same powers, different door.
 | Command | Description |
 |---------|-------------|
 | `/bg` | Background the current process (same as Ctrl+Shift+B) |
-| `/bg-list` | Open the interactive background task manager |
+| `/bg-list` | Open the live background task preview overlay (`↑/↓` task, `u/d` scroll, `Tab`/`p` prompt/info, `w` wrap, `e` editor, `x` kill, `r` remove, `q`/`Esc` close) |
+| `/bg-expand` | Toggle expanded inline output previews under each running task pill |
 | `/bg-version` | Show the loaded extension version/path for reload diagnostics |
 
 ## How It Works

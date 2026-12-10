@@ -16,6 +16,8 @@ export const MAX_LOG_BYTES = 100 * 1024 * 1024;
 export const OUTPUT_PREVIEW_CHARS = 12_000;
 export const RECENT_TERMINAL_KEEP = 20;
 export const MAX_CONCURRENT_JOBS = 16;
+/** Number of live log lines shown per running job when inline preview is expanded. */
+export const EXPANDED_PREVIEW_LINES = 4;
 
 // --- Monitor (streaming-event) constants ---
 /** Poll cadence for the line-accurate follower. Lines read within one tick are
@@ -66,11 +68,19 @@ export interface Job {
     id: string;
     name?: string;
     command: string;
+    /** Full task prompt for `agent_bg` jobs (shown cleanly in the UI detail view). */
+    prompt?: string;
     pid: number;
     startTime: number;
     status: JobStatus;
     exitCode?: number;
     logPath: string;
+    /** Raw JSON-event stream path for `agent_bg` (translated into `logPath`, never shown raw). */
+    rawLogPath?: string;
+    /** Latest human-readable activity summary (e.g. `▸ bash: curl ...`, `thinking…`). */
+    liveStatus?: string;
+    /** Live turn counter for background agents. */
+    turnCount?: number;
     proc?: ChildProcess;
     toolCallId: string;
     donePromise?: Promise<void>;
@@ -121,6 +131,43 @@ export const DELIVER_STEER = { deliverAs: "steer", triggerTurn: true } as const;
  *  takes just `{ deliverAs: "followUp" }`. */
 export const DELIVER_FOLLOWUP = { deliverAs: "followUp", triggerTurn: false } as const;
 
+// --- Custom TUI surface (minimal structural contract matching pi-tui) ---
+export interface UiTheme {
+    fg(colour: string, text: string): string;
+    bg?(colour: string, text: string): string;
+    bold?(text: string): string;
+    italic?(text: string): string;
+}
+
+export interface UiTui {
+    requestRender(): void;
+    terminal?: { columns?: number; rows?: number };
+}
+
+export interface UiMouseEvent {
+    type?: string;
+    button?: string;
+    deltaY?: number;
+    row?: number;
+    col?: number;
+}
+
+export interface UiComponent {
+    render(width: number): readonly string[];
+    handleInput?(data: string): void;
+    handleMouse?(event: UiMouseEvent): unknown;
+    invalidate(): void;
+    dispose?(): void;
+}
+
+export interface UiOverlayOptions {
+    width?: number | `${number}%`;
+    minWidth?: number;
+    maxHeight?: number | `${number}%`;
+    anchor?: string;
+    margin?: number;
+}
+
 // --- UI context ---
 export interface UiContext {
     ui: {
@@ -131,9 +178,21 @@ export interface UiContext {
             options?: { placement?: "aboveEditor" | "belowEditor" }
         ): void;
         setStatus(name: string, content: unknown): void;
-        theme: { fg(colour: string, text: string): string };
+        theme: UiTheme;
         select(title: string, options: string[]): Promise<string | undefined>;
         editor(title: string, content: string): Promise<string | undefined>;
+        custom?<T>(
+            factory: (
+                tui: UiTui,
+                theme: UiTheme,
+                keybindings: unknown,
+                done: (result: T) => void
+            ) => UiComponent | Promise<UiComponent>,
+            options?: {
+                overlay?: boolean;
+                overlayOptions?: UiOverlayOptions | (() => UiOverlayOptions);
+            }
+        ): Promise<T>;
     };
 }
 
